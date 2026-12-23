@@ -3,6 +3,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote_plus, urlparse
@@ -14,13 +15,13 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "hajduk_news.db")
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; Hajduk360Aggregator/4.0)"
+    "User-Agent": "Mozilla/5.0 (compatible; Hajduk360Aggregator/5.0)"
 }
 
-# Kraći, pouzdan Google News RSS upit za domaće vijesti
+# Google News RSS upit (zadržava sve izvore koje već pratiš)
 HR_RSS_QUERY = '"Hajduk" OR "Hajduk Split" OR "Poljud" when:2d'
 
-# Blokirane domene za globalni GDELT radar (kladionice, tablice, mreže, video)
+# Blokirane domene samo za očite kladionice, tablice i društvene mreže
 BLOCKED_DOMAINS = [
     "facebook.com",
     "instagram.com",
@@ -43,7 +44,7 @@ BLOCKED_DOMAINS = [
     "windrawwin.com",
 ]
 
-# Strogi filter relevantnosti u naslovu (izbacuje nerelevantan šum)
+# Strogi filter relevantnosti u naslovu
 TITLE_KEYWORDS = [
     "hajduk",
     "poljud",
@@ -57,6 +58,11 @@ TITLE_KEYWORDS = [
     "durdo",
 ]
 
+# Očit ne-nogometni šum (npr. film)
+NOISE_PHRASES = [
+    "hajduk u beogradu",
+]
+
 # Uzorci tipičnih kladioničarskih tablica i nizova rezultata
 TABLE_NOISE_PATTERNS = [
     r"\bpts,\s*j,\s*v,\s*n,\s*d\b",
@@ -65,6 +71,24 @@ TABLE_NOISE_PATTERNS = [
     r"prediction[s]?\s+and\s+betting",
     r"live\s+score\s*&\s*lineups",
     r"h2h\s+stats",
+]
+
+# Poznate .hr domene / izvori koji se mapiraju na Hrvatsku
+HR_DOMAIN_HINTS = [
+    ".hr",
+    "dalmatinskiportal",
+    "slobodnadalmacija",
+    "index",
+    "24sata",
+    "jutarnji",
+    "sportske",
+    "germanijak",
+    "telesport",
+    "telegram",
+    "vecernji",
+    "dnevnik",
+    "n1info",
+    "hrt",
 ]
 
 
@@ -78,9 +102,36 @@ def is_table_noise(title: str) -> bool:
     return any(re.search(pat, t) for pat in TABLE_NOISE_PATTERNS)
 
 
+def is_noise_phrase(title: str) -> bool:
+    t = title.lower()
+    return any(p in t for p in NOISE_PHRASES)
+
+
 def is_relevant_title(title: str) -> bool:
     t = title.lower()
     return any(kw in t for kw in TITLE_KEYWORDS)
+
+
+def detect_category_and_country(source: str, link: str, raw_country: str = "") -> tuple:
+    s = (source or "").lower()
+    u = (link or "").lower()
+    host = urlparse(u).netloc.lower() if u else ""
+
+    if raw_country and raw_country.lower() != "nepoznato":
+        if raw_country.lower() == "croatia" or host.endswith(".hr"):
+            return "domaci", "Croatia"
+        return "inozemni", raw_country.strip()
+
+    if host.endswith(".hr") or any(h in s or h in host for h in HR_DOMAIN_HINTS):
+        return "domaci", "Croatia"
+
+    # Ako je npr. portal.hr u naslovu/izvoru, ali u linku nema .hr, svejedno provjeri
+    if "portal.hr" in s or "portal.hr" in host:
+        return "domaci", "Croatia"
+
+    # Ostali izvori (npr. Goal.com, KarloBag.eu, strani portali) idu pod inozemni
+    fallback_country = host.replace("www.", "") if host else (source or "Nepoznato")
+    return "inozemni", fallback_country
 
 
 def parse_pub_ts(pub_str: str) -> int:
@@ -130,7 +181,7 @@ def fetch_hr_rss() -> list:
     items = []
     q = quote_plus(HR_RSS_QUERY)
     url = f"https://news.google.com/rss/search?q={q}&hl=hr&gl=HR&ceid=HR:hr"
-    print(f"Dohvaćam [Domaći HR RSS]: {url}")
+    print(f"Dohvaćam [RSS]: {url}")
 
     try:
         parsed = feedparser.parse(url)
@@ -139,7 +190,7 @@ def fetch_hr_rss() -> list:
             link = (entry.get("link") or "").strip()
             if not raw_title or not link:
                 continue
-            if not is_relevant_title(raw_title) or is_table_noise(raw_title):
+            if not is_relevant_title(raw_title) or is_table_noise(raw_title) or is_noise_phrase(raw_title):
                 continue
 
             source = ""
@@ -149,6 +200,9 @@ def fetch_hr_rss() -> list:
             if is_blocked_domain(source) or is_blocked_domain(link):
                 continue
 
+            category, country = detect_category_and_country(source, link)
+            lang = "hr" if category == "domaci" else "en"
+
             title = clean_title(raw_title, source)
             published = (entry.get("published") or "").strip()
             published_ts = parse_pub_ts(published)
@@ -157,19 +211,19 @@ def fetch_hr_rss() -> list:
                 {
                     "title": title,
                     "link": link,
-                    "source": source or "HR portal",
-                    "country": "Croatia",
+                    "source": source or "Portal",
+                    "country": country,
                     "published": published,
                     "published_ts": published_ts,
-                    "category": "domaci",
-                    "lang": "hr",
+                    "category": category,
+                    "lang": lang,
                     "origin": "rss",
                     "dedup_hash": make_hash(raw_title, link),
                 }
             )
-        print(f"  -> HR RSS pronašao relevantnih članaka: {len(items)}")
+        print(f"  -> RSS pronašao relevantnih članaka: {len(items)}")
     except Exception as e:
-        print(f"  -> Greška na HR RSS: {e}")
+        print(f"  -> Greška na RSS: {e}")
 
     return items
 
@@ -188,9 +242,18 @@ def fetch_gdelt_global() -> list:
     print(f"Dohvaćam [GDELT Global - cijeli svijet]: {url}")
 
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=20)
-        resp.raise_for_status()
-        data = resp.json()
+        resp = None
+        for attempt in range(3):
+            resp = requests.get(url, headers=HEADERS, timeout=20)
+            if resp.status_code == 429 and attempt < 2:
+                wait_s = 5 * (attempt + 1)
+                print(f"  -> GDELT 429 rate limit, čekam {wait_s}s...")
+                time.sleep(wait_s)
+                continue
+            resp.raise_for_status()
+            break
+
+        data = resp.json() if resp is not None else {}
         articles = data.get("articles", []) or []
 
         skipped = 0
@@ -208,20 +271,17 @@ def fetch_gdelt_global() -> list:
                 skipped += 1
                 continue
 
-            if is_table_noise(raw_title) or not is_relevant_title(raw_title):
+            if is_table_noise(raw_title) or is_noise_phrase(raw_title) or not is_relevant_title(raw_title):
                 skipped += 1
                 continue
 
-            country = (art.get("sourcecountry") or "Nepoznato").strip()
+            raw_country = (art.get("sourcecountry") or "Nepoznato").strip()
             lang_raw = (art.get("language") or "").strip().lower()
             lang = lang_raw[:2] if lang_raw else "en"
             seendate = (art.get("seendate") or "").strip()
             published_ts = parse_pub_ts(seendate)
 
-            is_domestic = country.lower() == "croatia" or domain.endswith(".hr")
-            category = "domaci" if is_domestic else "inozemni"
-            if is_domestic:
-                country = "Croatia"
+            category, country = detect_category_and_country(domain, link, raw_country)
 
             items.append(
                 {
