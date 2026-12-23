@@ -15,11 +15,14 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "hajduk_news.db")
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; Hajduk360Aggregator/5.0)"
+    "User-Agent": "Mozilla/5.0 (compatible; Hajduk360Aggregator/6.0)"
 }
 
 # Google News RSS upit (zadržava sve izvore koje već pratiš)
 HR_RSS_QUERY = '"Hajduk" OR "Hajduk Split" OR "Poljud" when:2d'
+
+# Serper.dev API ključ iz environment varijable (GitHub Secret: SERPER_API_KEY)
+SERPER_API_KEY = os.environ.get("SERPER_API_KEY", "").strip()
 
 # Blokirane domene samo za očite kladionice, tablice i društvene mreže
 BLOCKED_DOMAINS = [
@@ -125,11 +128,9 @@ def detect_category_and_country(source: str, link: str, raw_country: str = "") -
     if host.endswith(".hr") or any(h in s or h in host for h in HR_DOMAIN_HINTS):
         return "domaci", "Croatia"
 
-    # Ako je npr. portal.hr u naslovu/izvoru, ali u linku nema .hr, svejedno provjeri
     if "portal.hr" in s or "portal.hr" in host:
         return "domaci", "Croatia"
 
-    # Ostali izvori (npr. Goal.com, KarloBag.eu, strani portali) idu pod inozemni
     fallback_country = host.replace("www.", "") if host else (source or "Nepoznato")
     return "inozemni", fallback_country
 
@@ -228,6 +229,74 @@ def fetch_hr_rss() -> list:
     return items
 
 
+def fetch_serper_global() -> list:
+    items = []
+    if not SERPER_API_KEY:
+        print("Dohvaćam [Serper Global]: preskočeno (SERPER_API_KEY nije postavljen).")
+        return items
+
+    url = "https://google.serper.dev/search"
+    payload = {
+        "q": '"Hajduk Split"',
+        "tbs": "qdr:d",
+        "num": 30,
+    }
+    headers = {
+        "X-API-KEY": SERPER_API_KEY,
+        "Content-Type": "application/json",
+    }
+    print('Dohvaćam [Serper Global]: "Hajduk Split" (zadnja 24h)')
+
+    try:
+        resp = requests.post(url, json=payload, headers=headers, timeout=20)
+        resp.raise_for_status()
+        data = resp.json()
+        organic = data.get("organic", []) or []
+
+        skipped = 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+
+        for res in organic:
+            raw_title = (res.get("title") or "").strip()
+            link = (res.get("link") or "").strip()
+            if not raw_title or not link:
+                continue
+
+            domain = urlparse(link).netloc.replace("www.", "")
+            if is_blocked_domain(domain) or is_blocked_domain(link):
+                skipped += 1
+                continue
+
+            if is_table_noise(raw_title) or is_noise_phrase(raw_title) or not is_relevant_title(raw_title):
+                skipped += 1
+                continue
+
+            category, country = detect_category_and_country(domain, link)
+            lang = "hr" if category == "domaci" else "en"
+            date_str = (res.get("date") or "").strip()
+
+            items.append(
+                {
+                    "title": raw_title,
+                    "link": link,
+                    "source": domain,
+                    "country": country,
+                    "published": date_str or now_iso,
+                    "published_ts": now_ts,
+                    "category": category,
+                    "lang": lang,
+                    "origin": "serper",
+                    "dedup_hash": make_hash(raw_title, link),
+                }
+            )
+        print(f"  -> Serper pronašao: {len(items)} (filtrirano šuma: {skipped})")
+    except Exception as e:
+        print(f"  -> Greška na Serper API: {e}")
+
+    return items
+
+
 def fetch_gdelt_global() -> list:
     items = []
     url = (
@@ -239,7 +308,7 @@ def fetch_gdelt_global() -> list:
         "&timespan=3d"
         "&sort=datedesc"
     )
-    print(f"Dohvaćam [GDELT Global - cijeli svijet]: {url}")
+    print(f"Dohvaćam [GDELT Global - fallback]: {url}")
 
     try:
         resp = None
@@ -307,7 +376,13 @@ def fetch_gdelt_global() -> list:
 def fetch_all_articles() -> list:
     all_raw = []
     all_raw.extend(fetch_hr_rss())
-    all_raw.extend(fetch_gdelt_global())
+
+    serper_items = fetch_serper_global()
+    if serper_items:
+        all_raw.extend(serper_items)
+    else:
+        # Ako Serper nije postavljen ili je ostao bez kredita, probaj GDELT
+        all_raw.extend(fetch_gdelt_global())
 
     seen = set()
     unique_articles = []
