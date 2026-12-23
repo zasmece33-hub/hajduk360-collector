@@ -14,7 +14,9 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -r requirements.txt
-      - env:
+      - name: Run scraper
+        env:
           API_URL: ${{ secrets.PA_API_URL }}
           API_TOKEN: ${{ secrets.PA_API_TOKEN }}
+          SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
         run: python scraper.py --mode api
