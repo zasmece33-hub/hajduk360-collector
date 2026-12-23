@@ -1,0 +1,32 @@
+name: Hajduk360 Collector
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hajduk360-collector
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Fetch permitted feeds and upload
+        env:
+          HAJDUK360_INGEST_TOKEN: ${{ secrets.HAJDUK360_INGEST_TOKEN }}
+          HAJDUK360_INGEST_URL: ${{ secrets.HAJDUK360_INGEST_URL }}
+        run: python github/github_sender.py
